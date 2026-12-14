@@ -142,6 +142,9 @@ public:
     __aicore__ inline void CalcTopKBlockInfo(const RunInfo &info, uint32_t &curTopKIdx,
                                              uint64_t &curOffsetInSparseBlock, uint32_t curSeqIdx, uint32_t &copyRowCnt,
                                              int64_t &idInTopK);
+    __aicore__ inline uint32_t ContiguousTopKRows(const RunInfo &info, uint32_t curTopKIdx,
+                                                 uint64_t offset, uint32_t copyRowCnt, int64_t first,
+                                                 uint32_t capacity);
     __aicore__ inline void ComputeMm1(const RunInfo &info, const MSplitInfo mSplitInfo);
     __aicore__ inline void ComputeMm2(const RunInfo &info, const MSplitInfo mSplitInfo);
 
@@ -571,6 +574,33 @@ __aicore__ inline void SFAMatmulService<SFAT>::CalcTopKBlockInfo(const RunInfo &
 }
 
 template <typename SFAT>
+__aicore__ inline uint32_t SFAMatmulService<SFAT>::ContiguousTopKRows(
+    const RunInfo &info, uint32_t curTopKIdx, uint64_t offset, uint32_t copyRowCnt, int64_t first,
+    uint32_t capacity)
+{
+    // One selected row per index is required: do not merge sparse blocks,
+    // partially consumed entries, out-of-range entries, or non-paged KV.
+    if constexpr (!PAGE_ATTENTION) {
+        return 1;
+    }
+    if (constInfo.sparseBlockSize != 1 || offset != 0 || copyRowCnt != 1 || first < 0 ||
+        static_cast<uint64_t>(first) >= info.threshold || kvCacheBlockSize == 0 || capacity < 2) {
+        return 1;
+    }
+    const uint32_t pageRemaining = kvCacheBlockSize - static_cast<uint64_t>(first) % kvCacheBlockSize;
+    const uint32_t limit = capacity < pageRemaining ? capacity : pageRemaining;
+    uint32_t rows = 1;
+    while (rows < limit && curTopKIdx + rows < constInfo.sparseBlockCount) {
+        const int64_t next = topKGm.GetValue(info.topKBaseOffset + curTopKIdx + rows);
+        if (next != first + rows || static_cast<uint64_t>(next) >= info.threshold) {
+            break;
+        }
+        ++rows;
+    }
+    return rows;
+}
+
+template <typename SFAT>
 __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm1(const RunInfo &info, const MSplitInfo mSplitInfo)
 {
     // 最外层还需要一层m的循环
@@ -681,6 +711,12 @@ __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm1(const RunInfo &info, c
             } else {
                 while (copyFinishRowCnt < nL1Size) {
                     CalcTopKBlockInfo(info, curTopKIdx, curOffsetInSparseBlock, curSeqIdx, copyRowCnt, idInTopK);
+                    const uint32_t coalescedRows = ContiguousTopKRows(
+                        info, curTopKIdx, curOffsetInSparseBlock, copyRowCnt, idInTopK,
+                        nL1Size - copyFinishRowCnt);
+                    if (coalescedRows > 1) {
+                        copyRowCnt = coalescedRows;
+                    }
                     if (copyFinishRowCnt + copyRowCnt > nL1Size) {
                         copyRowCnt = nL1Size - copyFinishRowCnt;
                     }
@@ -751,6 +787,11 @@ __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm1(const RunInfo &info, c
                     // 更新循环变量
                     copyFinishRowCnt += copyRowCnt;
                     curSeqIdx += copyRowCnt;
+                    if (coalescedRows > 1) {
+                        curTopKIdx += coalescedRows - 1;
+                        idInTopK += coalescedRows - 1;
+                        copyRowCnt = 1;
+                    }
                 }
             }
 
@@ -940,6 +981,12 @@ __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm2(const RunInfo &info, c
                 } else {
                     while (copyFinishRowCnt < kL0Size) {
                         CalcTopKBlockInfo(info, curTopKIdx, curOffsetInSparseBlock, curSeqIdx, copyRowCnt, idInTopK);
+                        const uint32_t coalescedRows = ContiguousTopKRows(
+                            info, curTopKIdx, curOffsetInSparseBlock, copyRowCnt, idInTopK,
+                            kL0Size - copyFinishRowCnt);
+                        if (coalescedRows > 1) {
+                            copyRowCnt = coalescedRows;
+                        }
 
                         if (copyFinishRowCnt + copyRowCnt > kL0Size) {
                             copyRowCnt = kL0Size - copyFinishRowCnt;
@@ -979,6 +1026,11 @@ __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm2(const RunInfo &info, c
                         // 更新循环变量
                         copyFinishRowCnt += copyRowCnt;
                         curSeqIdx += copyRowCnt;
+                        if (coalescedRows > 1) {
+                            curTopKIdx += coalescedRows - 1;
+                            idInTopK += coalescedRows - 1;
+                            copyRowCnt = 1;
+                        }
                     }
                 }
             }

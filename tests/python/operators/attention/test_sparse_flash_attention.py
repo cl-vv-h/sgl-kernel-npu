@@ -189,8 +189,8 @@ def test_sparse_flash_attention_coalesced_kv_rows(q_len, capacity, page_size, he
     from sgl_kernel_npu.operators.attention import sparse_flash_attention
     from sgl_kernel_npu.operators.utils.generation import Generation, get_hardware
 
-    if get_hardware().generation != Generation.ARCH35:
-        pytest.skip("same-page KV coalescing is specific to arch35")
+    if get_hardware().generation not in (Generation.ARCH22, Generation.ARCH35):
+        pytest.skip("same-page KV coalescing requires arch22 or arch35")
 
     generator = torch.Generator(device="cpu").manual_seed(20261211)
     dtype = torch.bfloat16
